@@ -1,0 +1,125 @@
+# Builds play! for Windows on GitHub's own Windows machine and hands back a zip.
+# Secrets (Settings > Secrets and variables > Actions):
+#   TMDB_TOKEN         the TMDB key, built into the app
+#   SGDB_TOKEN         the SteamGridDB key (game pictures), built into the app
+#   PUBLIC_REPO_TOKEN  a key that can write to jasonbrowhat/play: with it, every build puts the
+#                      public download, its Setup and latest.json (what play! checks for updates)
+#                      on the public release by itself
+name: Build play! for Windows
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unzip the newest play! zip
+        shell: pwsh
+        run: |
+          $z = Get-ChildItem -Filter "Play-Windows-v*.zip" | Sort-Object { [version]($_.BaseName -replace 'Play-Windows-v','') } | Select-Object -Last 1
+          if ($z) { Expand-Archive -Path $z.FullName -DestinationPath . -Force; Write-Host "Using $($z.Name)" }
+
+      - name: Get Flutter
+        shell: bash
+        run: |
+          git clone --depth 1 -b stable https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+
+      - name: Make the Windows project
+        shell: bash
+        run: |
+          flutter config --enable-windows-desktop
+          flutter create --platforms=windows --org com.breadedgames --project-name play_app .
+          flutter pub get
+
+      - name: Add our own native bits
+        shell: bash
+        run: python tools/windows_native.py .
+
+      # the version from pubspec.yaml (2.1.0 -> 2.1), for the download names
+      - name: Version
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path pubspec.yaml -Pattern '^version:\s*([0-9.]+)').Matches[0].Groups[1].Value
+          $s = (($v -split '\.')[0..1]) -join '.'
+          "PLAY_VER=$s" >> $env:GITHUB_ENV
+          # the public one has its own number, in lib/edition.dart (publicVersion)
+          $p = (Select-String -Path lib/edition.dart -Pattern "publicVersion = '([0-9.]+)'").Matches[0].Groups[1].Value
+          "PUBLIC_VER=$p" >> $env:GITHUB_ENV
+          # Flutter wants three numbers (1.0 -> 1.0.0, 1.0.1 stays)
+          $parts = @($p -split '\.'); while ($parts.Count -lt 3) { $parts += '0' }
+          "PUBLIC_BUILD=$(($parts[0..2]) -join '.')" >> $env:GITHUB_ENV
+          Write-Host "play! $s (build files), $p (shown)"
+
+      # One build: the public play!, with everything in it
+      - name: Build the public one
+        shell: bash
+        env:
+          TMDB_TOKEN: ${{ secrets.TMDB_TOKEN }}
+          SGDB_TOKEN: ${{ secrets.SGDB_TOKEN }}
+        # its file details carry the public number too
+        run: flutter build windows --release --dart-define=TMDB_TOKEN="$TMDB_TOKEN" --dart-define=SGDB_TOKEN="$SGDB_TOKEN" --dart-define=PLAY_PUBLIC=true --dart-define=PLAY_BUILD=${{ github.run_number }} --build-name="$PUBLIC_BUILD" --build-number=1
+
+      - name: Zip the public one
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          Compress-Archive -Path build/windows/x64/runner/Release/* -DestinationPath "out/play! $env:PUBLIC_VER for Windows.zip"
+
+      # the public one's installer (Start menu, Settings > Apps, uninstall). If this step has
+      # trouble the zips above still come out.
+      - name: Make the public installer
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          if (!(Test-Path $iscc)) { $iscc = (Get-ChildItem "${env:ProgramFiles(x86)}","$env:ProgramFiles" -Recurse -Filter ISCC.exe -ErrorAction SilentlyContinue | Select-Object -First 1).FullName }
+          if (!$iscc) { Write-Host "::warning::Inno Setup isn't on this machine, so no Setup this time"; exit 1 }
+          Write-Host "Using $iscc"
+          & $iscc "/DAppVer=$env:PUBLIC_VER" "/DSrc=$pwd\build\windows\x64\runner\Release" "/O$pwd\out" tools\installer.iss
+          if ($LASTEXITCODE -ne 0) { Write-Host "::warning::The Setup couldn't be made (see this step's log)"; exit 1 }
+          Get-ChildItem out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: play! ${{ env.PUBLIC_VER }} for Windows
+          path: out/play! ${{ env.PUBLIC_VER }} for Windows.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: play! ${{ env.PUBLIC_VER }} Setup
+          path: out/play! ${{ env.PUBLIC_VER }} Setup.exe
+          if-no-files-found: warn
+
+      # Everyone's download: the public zip, its Setup and latest.json go on the public release
+      # (v<publicVersion>) in jasonbrowhat/play, replacing what was there. play! reads latest.json
+      # to know a newer build is out and updates itself.
+      - name: Post to the public download page
+        continue-on-error: true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.PUBLIC_REPO_TOKEN }}
+        run: |
+          if (!$env:GH_TOKEN) { Write-Host "::warning::No PUBLIC_REPO_TOKEN secret, so nothing was posted to jasonbrowhat/play"; exit 0 }
+          $repo = "jasonbrowhat/play"
+          $tag = "v$env:PUBLIC_VER"
+          New-Item -ItemType Directory -Force post | Out-Null
+          Copy-Item "out/play! $env:PUBLIC_VER for Windows.zip" "post/play-Windows.zip"
+          $hasSetup = Test-Path "out/play! $env:PUBLIC_VER Setup.exe"
+          if ($hasSetup) { Copy-Item "out/play! $env:PUBLIC_VER Setup.exe" "post/play-Setup.exe" }
+          @{ build = [int]$env:GITHUB_RUN_NUMBER; version = $env:PUBLIC_VER; zip = "play-Windows.zip"; setup = $(if ($hasSetup) { "play-Setup.exe" } else { "" }) } | ConvertTo-Json | Set-Content -Encoding utf8 post/latest.json
+          gh release view $tag -R $repo *> $null
+          if ($LASTEXITCODE -ne 0) { gh release create $tag -R $repo --title "play! $env:PUBLIC_VER" --notes "play! for Windows." }
+          # anything else on the release (older uploads by hand) goes, so only the newest is there
+          $keep = @("play-Windows.zip", "play-Setup.exe", "latest.json")
+          $old = gh release view $tag -R $repo --json assets --jq ".assets[].name"
+          foreach ($a in $old) { if ($keep -notcontains $a) { gh release delete-asset $tag $a -R $repo -y } }
+          gh release upload $tag (Get-ChildItem post).FullName -R $repo --clobber
+          if ($LASTEXITCODE -ne 0) { Write-Host "::warning::Posting to $repo didn't work (see this step's log)"; exit 1 }
+          Write-Host "Posted build $env:GITHUB_RUN_NUMBER to $repo $tag"
