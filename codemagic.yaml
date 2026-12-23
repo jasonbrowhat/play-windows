@@ -188,17 +188,36 @@ workflows:
           # build. This asks the question properly, in a second, by following each file's own
           # imports.
           python3 tools/scope_check.py lib
+          # brackets. This lived in Claude's own scratch folder until 10.2, which meant it never
+          # ran here and was lost when that folder was replaced. It is in tools/ now.
+          python3 -I tools/braces.py lib
           # three mistakes the analyzer calls errors, findable from the source alone in a second
           # rather than minutes in: a const collection with a `for` in it, an `await` on a method
           # that gives back nothing, and a private class or method nothing uses. All three cost
           # the 5.3 build.
           python3 tools/dart_lints.py lib
-          # and the logic checkers, which are Python ports of the risky parts tested against the
-          # Dart. Each one failed for real once before it existed.
-          for t in sweep pairing fix_sync qr_link outbox themes next_up sync_wire content_id \
-                   dupes list_source drive_sync redact resume preview_fit serve_bits; do
-            if [ -f "tools/$t.py" ]; then python3 -I "tools/$t.py" || exit 1; fi
+          # three more the analyzer calls errors and everything above was blind to: a named
+          # argument label with widget. on the front, a declaration left as a bare type with no
+          # name, and a required named parameter a call does not pass. All three shipped in 10.2
+          # with all fifty-one other checkers green, and cost a build with nineteen errors.
+          python3 -I tools/arg_check.py lib
+          # and the one shared reader those three stand on, with its own awkward cases as tests:
+          # three copies of it had drifted apart, and one was wrong about a raw string
+          python3 -I tools/dartsrc.py
+          # the type mistakes that need no type inference: a member a class has not got, reached
+          # through a catch variable or a widget field, and a dart:io name with no dart:io.
+          # 10.5 lost a build to six type errors with every other checker green.
+          python3 -I tools/type_check.py lib
+          # every batch checker: each one holds the rules of the version it is named for, so a
+          # later build cannot quietly undo what an earlier one was asked to do
+          for t in tools/batch*.py; do
+            python3 -I "$t"
           done
+          # everything that can sync, syncs: the three lists in state.dart have to agree, and a
+          # new setting has to be put in one of them rather than quietly never travelling
+          python3 -I tools/sync_all.py
+          # subtitle files: the reader, the writer and PC 3.64's fallback names
+          python3 -I tools/subfiles.py
           # and the analyzer too, which is the real authority, when it is available
           flutter analyze --no-fatal-infos --no-fatal-warnings || {
             echo "analyze found problems; see above"
