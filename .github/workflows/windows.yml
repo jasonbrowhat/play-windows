@@ -1,17 +1,23 @@
-# Builds play! for Windows on GitHub's own Windows machine and hands back ONE download:
-# "play! for Windows", with the Setup and the app folder inside.
-# Nothing is posted anywhere else.
+# Builds play! for Windows on GitHub's own Windows machine, then:
+#   - posts it as this repo's newest Release (the Setup, ready to download on its own, and
+#     latest.json): play! itself reads that and updates by itself, so you install it once and
+#     never download it again. Only the newest 3 Releases are kept.
+#   - hands back two downloads on the build's page: "play! Setup" (just the Setup) and
+#     "play! for the Store" (the Store package and its test files), so nothing extra comes along.
 #
 # Secrets (Settings > Secrets and variables > Actions):
 #   TMDB_TOKEN   the TMDB API Read Access Token (the long one starting eyJ), built into the app
 #   SGDB_TOKEN   the SteamGridDB key (game pictures), built into the app
-#   OPENSUBS_KEY (or OPENSUBS_TOKEN) the OpenSubtitles API key (Find subtitles, asked for by a TV), built into the app
 name: Build play! for Windows
 
 on:
   workflow_dispatch:
   push:
     branches: [main]
+
+# the Release needs to write to this repo (GitHub's own key for the build does it)
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -59,8 +65,7 @@ jobs:
         env:
           TMDB_TOKEN: ${{ secrets.TMDB_TOKEN }}
           SGDB_TOKEN: ${{ secrets.SGDB_TOKEN }}
-          OPENSUBS_KEY: ${{ secrets.OPENSUBS_KEY || secrets.OPENSUBS_TOKEN }}
-        run: flutter build windows --release --dart-define=TMDB_TOKEN="$TMDB_TOKEN" --dart-define=SGDB_TOKEN="$SGDB_TOKEN" --dart-define=OPENSUBS_KEY="$OPENSUBS_KEY" --dart-define=PLAY_PUBLIC=true --dart-define=PLAY_BUILD=${{ github.run_number }} --build-name="$PUBLIC_BUILD" --build-number=1
+        run: flutter build windows --release --dart-define=TMDB_TOKEN="$TMDB_TOKEN" --dart-define=SGDB_TOKEN="$SGDB_TOKEN" --dart-define=PLAY_PUBLIC=true --dart-define=PLAY_BUILD=${{ github.run_number }} --build-name="$PUBLIC_BUILD" --build-number=1
 
       # play.exe (and media_kit) need Microsoft's C++ runtime: MSVCP140.dll, VCRUNTIME140.dll and
       # friends. A PC that has never installed the "Visual C++ Redistributable" doesn't have them,
@@ -130,9 +135,38 @@ jobs:
           Copy-Item tools/msix/try.txt "out\How to try the Store package.txt"
           Write-Host "Store package $version made"
 
-      # the one download: the Setup and the app folder, kept 3 days so the storage never fills up
+      # the newest Release: the Setup (as play-setup.exe), the app as a zip (for a copy that
+      # wasn't installed with the Setup) and latest.json, which play! reads to update itself
+      - name: Post the Release
+        continue-on-error: true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $b = "${{ github.run_number }}"
+          New-Item -ItemType Directory -Force rel | Out-Null
+          $setup = Get-ChildItem out -Filter "*Setup*.exe" | Select-Object -First 1
+          if (!$setup) { Write-Host "::warning::No Setup, so no Release this time"; exit 1 }
+          Copy-Item $setup.FullName rel/play-setup.exe
+          Compress-Archive -Path "out/play! for Windows/*" -DestinationPath rel/play-windows.zip -Force
+          @{ build = [int]$b; version = "$env:PUBLIC_VER"; setup = "play-setup.exe"; zip = "play-windows.zip" } | ConvertTo-Json | Set-Content rel/latest.json -Encoding UTF8
+          gh release create "b$b" rel/play-setup.exe rel/play-windows.zip rel/latest.json --title "play! $env:PUBLIC_VER (build $b)" --notes "Install it once with play-setup.exe. After that, play! updates itself." --latest
+          # keep the newest 3
+          $old = gh release list --limit 100 --json tagName --jq '.[].tagName' | Select-Object -Skip 3
+          foreach ($t in $old) { gh release delete $t --yes --cleanup-tag }
+
+      # the downloads on this build's page, kept 3 days so the storage never fills up
       - uses: actions/upload-artifact@v4
         with:
-          name: play! for Windows
-          path: out/
+          name: play! Setup
+          path: out/*Setup*.exe
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        continue-on-error: true
+        with:
+          name: play! for the Store
+          path: |
+            out/*.msix
+            out/*.cer
+            out/*.txt
           retention-days: 3
